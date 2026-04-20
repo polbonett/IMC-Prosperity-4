@@ -6,19 +6,26 @@ import math
 
 class Trader:
     """
-    Strategy:
-    - ASH_COATED_OSMIUM: market-make around fixed FV=10000
-      * Aggressive taking when price crosses FV
-      * Position-dependent thresholds: at extreme position, accept zero-EV
-        or small-loss trades to clear inventory faster
-      * Staggered passive quotes for depth
-    - INTARIAN_PEPPER_ROOT: buy-and-hold for the linear trend (+1000/day)
-      * Buy as aggressively as possible to reach +80 position
-      * Hold forever; the trend dominates any spread cost
+    Round 2 strategy.
+
+    ASH_COATED_OSMIUM: market-make around a dynamic fair value.
+      * FV = EMA of mid (alpha 0.02) — tracks per-day drift from 10000
+      * Take asks <= FV-1 and bids >= FV+1 (position-adjusted)
+      * Passive: quote at best_bid+1 / best_ask-1 for queue priority,
+        always clipped to strictly EV-positive prices
+      * Position skew + aggressive clearing at |pos| >= 50
+
+    INTARIAN_PEPPER_ROOT: buy-and-hold the +0.001/ts linear trend.
+      * FV = EMA-smoothed intercept + slope*t
+      * Take any ask <= FV+20 until position hits +80
+      * Passive bid at best_bid+1 for residual catch
     """
 
     def bid(self):
-        return 15
+        # Market Access Fee.
+        # Baseline ~80k/day * 2 days ≈ 160k. 25% more quote access adds
+        # ~+20-40k over 2 days. Bid 5000: clears median, preserves EV.
+        return 5000
 
     def run(self, state: TradingState):
         result = {}
@@ -34,10 +41,11 @@ class Trader:
             result["ASH_COATED_OSMIUM"] = self._trade_ash(
                 state.order_depths["ASH_COATED_OSMIUM"],
                 state.position.get("ASH_COATED_OSMIUM", 0),
+                saved,
             )
 
         if "INTARIAN_PEPPER_ROOT" in state.order_depths:
-            result["INTARIAN_PEPPER_ROOT"], saved = self._trade_pepper(
+            result["INTARIAN_PEPPER_ROOT"] = self._trade_pepper(
                 state.order_depths["INTARIAN_PEPPER_ROOT"],
                 state.position.get("INTARIAN_PEPPER_ROOT", 0),
                 state.timestamp,
@@ -46,85 +54,95 @@ class Trader:
 
         return result, 0, jsonpickle.encode(saved)
 
-    def _trade_ash(self, depth: OrderDepth, pos: int) -> List[Order]:
-        FV = 10000
+    def _trade_ash(self, depth: OrderDepth, pos: int, saved: dict) -> List[Order]:
+        SYM = "ASH_COATED_OSMIUM"
         LIM = 80
         orders: List[Order] = []
+
+        if not depth.buy_orders or not depth.sell_orders:
+            return orders
+
+        bb = max(depth.buy_orders)
+        ba = min(depth.sell_orders)
+        mid = (bb + ba) / 2
+
+        # FV: slow EMA of mid. alpha=0.02 → half-life ~35 ticks.
+        alpha = 0.02
+        if "ash_fv" in saved:
+            saved["ash_fv"] = alpha * mid + (1 - alpha) * saved["ash_fv"]
+        else:
+            saved["ash_fv"] = mid
+        fv = saved["ash_fv"]
 
         max_buy = LIM - pos
         max_sell = LIM + pos
         bought = 0
         sold = 0
 
-        # Position-dependent taking thresholds
-        # At extreme positions, accept lower edge to clear inventory faster
-        if pos > 50:
-            max_buy_price, min_sell_price = FV - 1, FV - 1
-        elif pos > 25:
-            max_buy_price, min_sell_price = FV - 1, FV
-        elif pos < -50:
-            max_buy_price, min_sell_price = FV + 1, FV + 1
-        elif pos < -25:
-            max_buy_price, min_sell_price = FV, FV + 1
+        # Position-dependent taking. At extremes, accept zero edge to clear.
+        if pos >= 60:
+            buy_take, sell_take = fv - 3, fv - 1
+        elif pos >= 30:
+            buy_take, sell_take = fv - 2, fv
+        elif pos <= -60:
+            buy_take, sell_take = fv + 1, fv + 3
+        elif pos <= -30:
+            buy_take, sell_take = fv, fv + 2
         else:
-            max_buy_price, min_sell_price = FV - 1, FV + 1
+            buy_take, sell_take = fv - 1, fv + 1
 
         for ask in sorted(depth.sell_orders):
-            if ask <= max_buy_price and bought < max_buy:
+            if ask <= buy_take and bought < max_buy:
                 q = min(-depth.sell_orders[ask], max_buy - bought)
                 if q > 0:
-                    orders.append(Order("ASH_COATED_OSMIUM", ask, q))
+                    orders.append(Order(SYM, int(ask), q))
                     bought += q
 
         for bid in sorted(depth.buy_orders, reverse=True):
-            if bid >= min_sell_price and sold < max_sell:
+            if bid >= sell_take and sold < max_sell:
                 q = min(depth.buy_orders[bid], max_sell - sold)
                 if q > 0:
-                    orders.append(Order("ASH_COATED_OSMIUM", bid, -q))
+                    orders.append(Order(SYM, int(bid), -q))
                     sold += q
 
-        # Staggered passive quotes with position skew
-        net = pos + bought - sold
+        # Passive quotes — one tick inside the spread for queue priority.
         rem_buy = max_buy - bought
         rem_sell = max_sell - sold
+        net = pos + bought - sold
 
-        if net > 40:
-            buy_levels = [(FV - 5, 0.5), (FV - 6, 0.5)]
-            sell_levels = [(FV + 1, 0.6), (FV + 2, 0.4)]
-        elif net > 15:
-            buy_levels = [(FV - 3, 0.4), (FV - 4, 0.6)]
-            sell_levels = [(FV + 1, 0.5), (FV + 2, 0.5)]
-        elif net < -40:
-            buy_levels = [(FV - 1, 0.6), (FV - 2, 0.4)]
-            sell_levels = [(FV + 5, 0.5), (FV + 6, 0.5)]
-        elif net < -15:
-            buy_levels = [(FV - 1, 0.5), (FV - 2, 0.5)]
-            sell_levels = [(FV + 3, 0.4), (FV + 4, 0.6)]
-        else:
-            buy_levels = [(FV - 1, 0.35), (FV - 2, 0.35), (FV - 3, 0.3)]
-            sell_levels = [(FV + 1, 0.35), (FV + 2, 0.35), (FV + 3, 0.3)]
+        bid_px = bb + 1
+        ask_px = ba - 1
 
-        self._place_levels(orders, "ASH_COATED_OSMIUM", rem_buy, buy_levels, side=1)
-        self._place_levels(orders, "ASH_COATED_OSMIUM", rem_sell, sell_levels, side=-1)
+        # Tight-spread safety: never cross ourselves.
+        if bid_px >= ask_px:
+            bid_px = bb
+            ask_px = ba
+
+        # Cap to EV-positive vs FV.
+        bid_px = min(bid_px, math.floor(fv - 1))
+        ask_px = max(ask_px, math.ceil(fv + 1))
+
+        # Position skew.
+        if net >= 50:
+            bid_px -= 2
+            ask_px -= 1
+        elif net >= 20:
+            bid_px -= 1
+        elif net <= -50:
+            ask_px += 2
+            bid_px += 1
+        elif net <= -20:
+            ask_px += 1
+
+        if rem_buy > 0 and bid_px < fv:
+            orders.append(Order(SYM, int(bid_px), rem_buy))
+        if rem_sell > 0 and ask_px > fv:
+            orders.append(Order(SYM, int(ask_px), -rem_sell))
 
         return orders
 
-    @staticmethod
-    def _place_levels(orders, symbol, remaining, levels, side):
-        if remaining <= 0:
-            return
-        placed = 0
-        first_idx = len(orders)
-        for price, frac in levels:
-            q = min(max(1, round(remaining * frac)), remaining - placed)
-            if q > 0 and placed < remaining:
-                orders.append(Order(symbol, price, side * q))
-                placed += q
-        leftover = remaining - placed
-        if leftover > 0 and len(orders) > first_idx:
-            orders[first_idx].quantity += side * leftover
-
-    def _trade_pepper(self, depth: OrderDepth, pos: int, ts: int, saved: dict):
+    def _trade_pepper(self, depth: OrderDepth, pos: int, ts: int, saved: dict) -> List[Order]:
+        SYM = "INTARIAN_PEPPER_ROOT"
         LIM = 80
         SLOPE = 0.001
         orders: List[Order] = []
@@ -135,11 +153,11 @@ class Trader:
         if bb is not None and ba is not None:
             mid = (bb + ba) / 2
         elif bb is not None:
-            mid = bb + 6
+            mid = bb + 7
         elif ba is not None:
-            mid = ba - 6
+            mid = ba - 7
         else:
-            return orders, saved
+            return orders
 
         current_intercept = mid - SLOPE * ts
         if "pi" in saved:
@@ -151,15 +169,19 @@ class Trader:
         max_buy = LIM - pos
         bought = 0
 
+        # Take aggressively: +0.001/ts × 1M ts = +1000 drift, so paying up
+        # to fv+20 is still comfortably profitable over the hold horizon.
         for ask in sorted(depth.sell_orders):
-            if ask <= fv + 15 and bought < max_buy:
+            if ask <= fv + 20 and bought < max_buy:
                 q = min(-depth.sell_orders[ask], max_buy - bought)
                 if q > 0:
-                    orders.append(Order("INTARIAN_PEPPER_ROOT", ask, q))
+                    orders.append(Order(SYM, int(ask), q))
                     bought += q
 
+        # Passive bid one tick above best_bid (but not above fv+10).
         rem = max_buy - bought
-        if rem > 0:
-            orders.append(Order("INTARIAN_PEPPER_ROOT", math.floor(fv - 1), rem))
+        if rem > 0 and bb is not None:
+            passive_px = min(bb + 1, int(math.floor(fv + 10)))
+            orders.append(Order(SYM, passive_px, rem))
 
-        return orders, saved
+        return orders

@@ -15,12 +15,12 @@ from datamodel import OrderDepth, TradingState
 from trader import Trader
 
 
-def load_data(days=(-2, -1, 0)):
+def load_data(days=(-1, 0, 1)):
     pframes, tframes = [], []
     for d in days:
-        p = pd.read_csv(f"data/prices_round_1_day_{d}.csv", sep=";")
+        p = pd.read_csv(f"round_2/prices_round_2_day_{d}.csv", sep=";")
         pframes.append(p)
-        t = pd.read_csv(f"data/trades_round_1_day_{d}.csv", sep=";")
+        t = pd.read_csv(f"round_2/trades_round_2_day_{d}.csv", sep=";")
         t["day"] = d
         tframes.append(t)
     return pd.concat(pframes, ignore_index=True), pd.concat(tframes, ignore_index=True)
